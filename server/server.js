@@ -85,6 +85,8 @@ const del = (arr, x) => { const i = arr.indexOf(x); if (i >= 0) arr.splice(i, 1)
 
 // ---------- HTTP ----------
 const app = express();
+// за распределителем (HAProxy с PROXY protocol) настоящий адрес клиента приходит в заголовке соединения
+app.use((req, res, next) => { const ip = req.socket && req.socket.proxiedIp; if (ip) Object.defineProperty(req, 'ip', { value: ip }); next(); });
 app.set('trust proxy', false);
 app.use(express.json({ limit: '256kb' }));
 app.use((req, res, next) => { res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'SAMEORIGIN' }); next(); });
@@ -627,9 +629,48 @@ function gameFlood(me) {
 const leaveTimers = new Map();
 const reloadSent = new Map(); // token -> когда последний раз просили перезагрузиться
 
-const server = process.env.CERT
+// PROXY_PROTOCOL=1: Ahazang стоит за HAProxy (порт 443 делится с другой программой по имени домена).
+// HAProxy передаёт соединение как есть (TLS не расшифровывает) и в начале — строку «PROXY TCP4 <ip клиента> …».
+const PROXY = process.env.PROXY_PROTOCOL === '1';
+const server = process.env.CERT && !PROXY
   ? https.createServer({ cert: fs.readFileSync(process.env.CERT), key: fs.readFileSync(process.env.KEY) }, app)
   : http.createServer(app);
+let front = null;
+if (PROXY) {
+  const tls = require('tls'), net = require('net'), { Duplex } = require('stream');
+  const ctx = process.env.CERT ? tls.createSecureContext({ cert: fs.readFileSync(process.env.CERT), key: fs.readFileSync(process.env.KEY) }) : null;
+  // поток поверх сокета, в начало которого возвращены байты после строки PROXY
+  class Rest extends Duplex {
+    constructor(sock, head) {
+      super(); this.s = sock; if (head.length) this.push(head);
+      sock.on('data', (d) => { if (!this.push(d)) sock.pause(); });
+      sock.on('end', () => this.push(null)); sock.on('error', (e) => this.destroy(e)); sock.on('close', () => this.destroy());
+    }
+    _read() { this.s.resume(); }
+    _write(c, e, cb) { this.s.write(c, e, cb); }
+    _final(cb) { this.s.end(); cb(); }
+    _destroy(e, cb) { this.s.destroy(); cb(e); }
+  }
+  front = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    sock.setTimeout(15000, () => sock.destroy());
+    const onData = (d) => {
+      buf = Buffer.concat([buf, d]);
+      const i = buf.indexOf('\r\n');
+      if (i < 0) { if (buf.length > 120) sock.destroy(); return; }
+      sock.removeListener('data', onData); sock.pause(); sock.setTimeout(0);
+      const m = buf.subarray(0, i).toString().match(/^PROXY (?:TCP4|TCP6) (\S+) /);
+      if (!m && !buf.subarray(0, i).toString().startsWith('PROXY UNKNOWN')) return sock.destroy();
+      const rest = new Rest(sock, buf.subarray(i + 2));
+      const conn = ctx ? new tls.TLSSocket(rest, { isServer: true, secureContext: ctx }) : rest;
+      conn.proxiedIp = m ? m[1].replace(/^::ffff:/, '') : '';
+      conn.on('error', () => {});
+      server.emit('connection', conn);
+    };
+    sock.on('data', onData);
+    sock.on('error', () => {});
+  });
+}
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
 
 wss.on('connection', (ws, req) => {
@@ -749,4 +790,5 @@ function broadcastPresence(login, on) {
 }
 setInterval(() => wss.clients.forEach((ws) => { if (!ws.isAlive) return ws.terminate(); ws.isAlive = false; ws.ping(); }), 25000);
 
-server.listen(PORT, () => console.log(`Ahazang: ${process.env.CERT ? 'https' : 'http'}://${DOMAIN}:${PORT}  (админ: /admin.html)`));
+if (front) front.listen(PORT, '127.0.0.1', () => console.log(`Ahazang: за HAProxy, 127.0.0.1:${PORT} (PROXY protocol), домен ${DOMAIN}`));
+else server.listen(PORT, () => console.log(`Ahazang: ${process.env.CERT ? 'https' : 'http'}://${DOMAIN}:${PORT}  (админ: /admin.html)`));
