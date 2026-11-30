@@ -3,12 +3,12 @@
 # Настройки (необязательно):  DOMAIN=ahazang.klegal.ru  ADMIN_IPS="1.2.3.4 5.6.7.8"  sudo -E bash install.sh
 # Перенос со старого сервера: положите архив /root/ahazang-data.tgz (см. README) до запуска.
 # Порт 443 занят VPN (sing-box/Xray и т.п.):  VPN_BACKEND=127.0.0.1:4443 bash install.sh
-#   — перед портом 443 встанет HAProxy: ahazang.klegal.ru → Ahazang (127.0.0.1:8443), остальное → VPN_BACKEND.
+#   — перед портом 443 встанет HAProxy: ahazang.klegal.ru → Ahazang (127.0.0.1:18443), остальное → VPN_BACKEND.
 #   Сам VPN заранее переведите на VPN_BACKEND (см. README, раздел «Общий порт 443»).
 # Порт 80 занят Caddy: сертификат получается через Caddy (папка /var/www/ahazang-acme), сайты Caddy не затрагиваются.
 set -e
 DOMAIN=${DOMAIN:-ahazang.klegal.ru}
-if [ -n "$VPN_BACKEND" ]; then PORT=${PORT:-8443}; PROXY_PROTOCOL=1; else PORT=${PORT:-443}; fi
+if [ -n "$VPN_BACKEND" ]; then PORT=${PORT:-18443}; PROXY_PROTOCOL=1; else PORT=${PORT:-443}; fi
 DIR=/opt/ahazang
 SRC=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "Запустите от root: sudo bash install.sh"; exit 1; }
