@@ -23,6 +23,15 @@ DNS: A-запись `ahazang.klegal.ru` → `195.10.205.90` (уже добавл
 
     cd /tmp && rm -rf hx && mkdir hx && curl -sL https://github.com/Arthuralend/Heraxos/archive/refs/heads/main.tar.gz | tar xz -C hx --strip-components=1 && cp hx/server/server.js /opt/ahazang/ && cp -r hx/server/public/. /opt/ahazang/public/ && systemctl restart ahazang
 
+**Общий порт 443 с VPN (sing-box, Xray и т.п.)** — если 443/tcp уже занят VPN:
+1. Переведите VPN на внутренний порт 4443, например для sing-box: в `/etc/sing-box/config.json` у входящего
+   подключения `"listen_port": 443` → `4443` (строку `"server_port": 443` внутри `reality`/`handshake` не трогайте),
+   затем `systemctl restart sing-box`.
+2. Установите Ahazang: `VPN_BACKEND=127.0.0.1:4443 bash install.sh`. Перед портом 443 встанет HAProxy:
+   подключения к `ahazang.klegal.ru` уйдут в Ahazang (127.0.0.1:8443, PROXY protocol — настоящие адреса клиентов
+   сохраняются), все остальные — в VPN без изменений. Клиентам VPN ничего менять не нужно.
+3. Если порт 80 занят Caddy, сертификат получится через него (в Caddyfile добавится блок `http://ahazang.klegal.ru`).
+
 **Управление:** `systemctl restart ahazang`, журнал — `journalctl -u ahazang -f`,
 копии базы — `/var/backups/ahazang` (каждый день, 14 дней).
 

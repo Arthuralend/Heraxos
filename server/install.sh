@@ -2,9 +2,13 @@
 # Установка Ahazang на Ubuntu/Debian.  Запуск из папки server:  sudo bash install.sh
 # Настройки (необязательно):  DOMAIN=ahazang.klegal.ru  ADMIN_IPS="1.2.3.4 5.6.7.8"  sudo -E bash install.sh
 # Перенос со старого сервера: положите архив /root/ahazang-data.tgz (см. README) до запуска.
+# Порт 443 занят VPN (sing-box/Xray и т.п.):  VPN_BACKEND=127.0.0.1:4443 bash install.sh
+#   — перед портом 443 встанет HAProxy: ahazang.klegal.ru → Ahazang (127.0.0.1:8443), остальное → VPN_BACKEND.
+#   Сам VPN заранее переведите на VPN_BACKEND (см. README, раздел «Общий порт 443»).
+# Порт 80 занят Caddy: сертификат получается через Caddy (папка /var/www/ahazang-acme), сайты Caddy не затрагиваются.
 set -e
 DOMAIN=${DOMAIN:-ahazang.klegal.ru}
-PORT=${PORT:-443}
+if [ -n "$VPN_BACKEND" ]; then PORT=${PORT:-8443}; PROXY_PROTOCOL=1; else PORT=${PORT:-443}; fi
 DIR=/opt/ahazang
 SRC=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "Запустите от root: sudo bash install.sh"; exit 1; }
@@ -30,6 +34,7 @@ echo "== Пакеты"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq curl coturn certbot openssl >/dev/null
+[ -n "$VPN_BACKEND" ] && apt-get install -y -qq haproxy >/dev/null
 if ! command -v node >/dev/null || [ "$(node -v | cut -c2- | cut -d. -f1)" -lt 20 ]; then
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null; apt-get install -y -qq nodejs >/dev/null
 fi
@@ -37,7 +42,17 @@ echo "Node $(node -v)"
 
 echo "== Проверка портов"
 systemctl stop ahazang 2>/dev/null || true
-for p in 80 $PORT 3478 5349; do
+# порт 80 может держать Caddy — тогда сертификат получим через него
+CADDY80=0
+if ss -lntp | grep -E "[:.]80\s" | grep -q '"caddy"'; then CADDY80=1; echo "Порт 80 у Caddy — сертификат получим через Caddy"; fi
+CHECK="$PORT 3478 5349"; [ $CADDY80 = 1 ] || CHECK="80 $CHECK"
+if [ -n "$VPN_BACKEND" ]; then
+  # 443 должен быть свободен или уже у HAProxy (повторная установка)
+  if ss -lntp | grep -E "[:.]443\s" | grep -qv '"haproxy"'; then
+    echo "Порт 443 ещё занят — сначала переведите VPN на $VPN_BACKEND и перезапустите его:"; ss -lntp | grep -E "[:.]443\s"; exit 1
+  fi
+fi
+for p in $CHECK; do
   if ss -lntup | grep -E "[:.]$p\s" | grep -qv '"turnserver"'; then echo "Порт $p занят другой программой:"; ss -lntup | grep -E "[:.]$p\s"; exit 1; fi
 done
 systemctl stop coturn 2>/dev/null || true
@@ -51,7 +66,7 @@ echo "== Перенос данных со старого сервера"
 if [ -f /root/ahazang-data.tgz ] && [ ! -f $DIR/data/db.json ]; then
   T=$(mktemp -d); tar xzf /root/ahazang-data.tgz -C "$T"
   [ -d "$T/data" ] && cp -a "$T/data/." $DIR/data/
-  [ -f "$T/.env" ] && grep -E '^(VAPID_PUBLIC|VAPID_PRIVATE|ADMIN_PASSWORD)=' "$T/.env" > $DIR/.env.migrated || true
+  [ -f "$T/.env" ] && grep -E '^(VAPID_PUBLIC|VAPID_PRIVATE|ADMIN_PASSWORD|APNS_[A-Z_]+)=' "$T/.env" > $DIR/.env.migrated || true
   rm -rf "$T"
   echo "Перенесено: $(du -sh $DIR/data | cut -f1)"
 else
@@ -60,7 +75,19 @@ fi
 
 echo "== SSL-сертификат для $DOMAIN"
 if [ ! -f /etc/letsencrypt/live/$DOMAIN/fullchain.pem ]; then
-  certbot certonly --standalone -d $DOMAIN --agree-tos --register-unsafely-without-email -n
+  if [ $CADDY80 = 1 ]; then
+    mkdir -p /var/www/ahazang-acme
+    CF=/etc/caddy/Caddyfile
+    if ! grep -q "http://$DOMAIN" $CF; then
+      cp $CF $CF.bak-ahazang
+      printf '\n# Ahazang: проверка сертификата Let'"'"'s Encrypt\nhttp://%s {\n    root * /var/www/ahazang-acme\n    file_server\n}\n' "$DOMAIN" >> $CF
+      caddy validate --config $CF --adapter caddyfile >/dev/null 2>&1 || { cp $CF.bak-ahazang $CF; echo "Caddyfile не прошёл проверку — вернул как было"; exit 1; }
+      systemctl reload caddy
+    fi
+    certbot certonly --webroot -w /var/www/ahazang-acme -d $DOMAIN --agree-tos --register-unsafely-without-email -n
+  else
+    certbot certonly --standalone -d $DOMAIN --agree-tos --register-unsafely-without-email -n
+  fi
 fi
 CERT=/etc/letsencrypt/live/$DOMAIN/fullchain.pem
 KEY=/etc/letsencrypt/live/$DOMAIN/privkey.pem
@@ -79,6 +106,7 @@ TURN_SECRET=$(openssl rand -hex 24)
 MAX_FILE_MB=100
 FILE_DAYS=365
 E
+  [ -n "$PROXY_PROTOCOL" ] && echo "PROXY_PROTOCOL=1" >> $DIR/.env
   [ -f $DIR/.env.migrated ] && cat $DIR/.env.migrated >> $DIR/.env
 fi
 rm -f $DIR/.env.migrated
@@ -146,6 +174,38 @@ mkdir -p /etc/letsencrypt/renewal-hooks/deploy
 printf '#!/bin/sh\nchmod 644 /etc/letsencrypt/archive/%s/privkey*.pem\nsystemctl restart ahazang coturn\n' "$DOMAIN" > /etc/letsencrypt/renewal-hooks/deploy/ahazang.sh
 chmod +x /etc/letsencrypt/renewal-hooks/deploy/ahazang.sh
 
+if [ -n "$VPN_BACKEND" ]; then
+  sed -i "s/^PORT=.*/PORT=$PORT/" $DIR/.env
+  grep -q '^PROXY_PROTOCOL=' $DIR/.env || echo "PROXY_PROTOCOL=1" >> $DIR/.env
+  systemctl restart ahazang
+  echo "== HAProxy на 443: $DOMAIN → Ahazang, остальное → $VPN_BACKEND"
+  [ -f /etc/haproxy/haproxy.cfg ] && [ ! -f /etc/haproxy/haproxy.cfg.bak-ahazang ] && cp /etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg.bak-ahazang
+  cat > /etc/haproxy/haproxy.cfg <<E
+global
+    log /dev/log local0
+    maxconn 20000
+defaults
+    mode tcp
+    log global
+    timeout connect 5s
+    timeout client 1h
+    timeout server 1h
+frontend tls443
+    bind :443
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req_ssl_hello_type 1 }
+    tcp-request content accept if { req.len ge 16 } !{ req_ssl_hello_type 1 }
+    use_backend ahazang if { req.ssl_sni -i $DOMAIN }
+    default_backend vpn
+backend ahazang
+    server ahazang 127.0.0.1:$PORT send-proxy
+backend vpn
+    server vpn $VPN_BACKEND
+E
+  haproxy -c -f /etc/haproxy/haproxy.cfg >/dev/null
+  systemctl enable haproxy >/dev/null; systemctl restart haproxy
+fi
+
 echo "== Ежедневная копия базы (14 дней, /var/backups/ahazang)"
 cat > /etc/cron.daily/ahazang-backup <<'E'
 #!/bin/sh
@@ -157,13 +217,14 @@ chmod +x /etc/cron.daily/ahazang-backup
 
 echo "== Фаервол"
 if command -v ufw >/dev/null && ufw status | grep -q active; then
-  ufw allow 80/tcp; ufw allow $PORT/tcp; ufw allow 3478; ufw allow 5349/tcp; ufw allow 40000:49999/udp
+  ufw allow 80/tcp; ufw allow 443/tcp; ufw allow 3478; ufw allow 5349/tcp; ufw allow 40000:49999/udp
 else
   echo "ufw не включён — если у хостинга есть внешний фаервол, откройте: 80/tcp, $PORT/tcp, 3478 tcp+udp, 5349/tcp, 40000-49999/udp"
 fi
 
 sleep 2; systemctl --no-pager -l status ahazang | head -5
 echo
-echo "Готово: https://$DOMAIN$([ "$PORT" = 443 ] || echo ":$PORT")  (в браузере — страница «Скачайте приложение»)"
-echo "Админка: https://$DOMAIN$([ "$PORT" = 443 ] || echo ":$PORT")/admin.html"
+PUB=$([ -n "$VPN_BACKEND" ] || [ "$PORT" = 443 ] || echo ":$PORT")
+echo "Готово: https://$DOMAIN$PUB  (в браузере — страница «Скачайте приложение»)"
+echo "Админка: https://$DOMAIN$PUB/admin.html"
 echo "Пароль администратора: $(grep '^ADMIN_PASSWORD=' $DIR/.env | cut -d= -f2)   (хранится в $DIR/.env)"
