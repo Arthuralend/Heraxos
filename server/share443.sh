@@ -49,7 +49,7 @@ else echo "/root/apns.p8 нет — пропускаю (если ключ уже
 
 echo "== 4/4 Проверка"
 sleep 3
-ss -lntp | grep -E '[:.](443|4443|8443)\s'
+ss -lntp | grep -E '[:.](443|4443|18443)\s'
 systemctl is-active --quiet haproxy || rollback "HAProxy не запустился"
 systemctl is-active --quiet ahazang || rollback "Ahazang не запустился"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' --resolve $DOMAIN:443:127.0.0.1 https://$DOMAIN/ || true)
